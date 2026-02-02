@@ -524,7 +524,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     maxSpeakerCount: 2,
                 },
                 contextWindowCompression: { slidingWindow: {} },
-                speechConfig: { languageCode: language },
+                speechConfig: { languageCode: language === 'en-IN' ? 'en-US' : language },
                 systemInstruction: {
                     parts: [{ text: systemPrompt }],
                 },
