@@ -619,28 +619,37 @@ async function captureManualScreenshot(imageQuality = null) {
             return;
         }
 
-        // Ensure canvas dimensions are valid
-        if (offscreenCanvas.width === 0 || offscreenCanvas.height === 0) {
-            offscreenCanvas.width = hiddenVideo.videoWidth || 1920;
-            offscreenCanvas.height = hiddenVideo.videoHeight || 1080;
-            console.log(`Canvas resized to: ${offscreenCanvas.width}x${offscreenCanvas.height}`);
+        // Downscale to max 1280px wide for faster transfer — vision models don't need 4K
+        const MAX_WIDTH = 1280;
+        const srcW = hiddenVideo.videoWidth || 1920;
+        const srcH = hiddenVideo.videoHeight || 1080;
+        let destW = srcW;
+        let destH = srcH;
+        
+        if (srcW > MAX_WIDTH) {
+            destW = MAX_WIDTH;
+            destH = Math.round(srcH * (MAX_WIDTH / srcW));
         }
 
-        offscreenContext.drawImage(hiddenVideo, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+        offscreenCanvas.width = destW;
+        offscreenCanvas.height = destH;
+        console.log(`Canvas resized to: ${destW}x${destH}`);
+
+        offscreenContext.drawImage(hiddenVideo, 0, 0, destW, destH);
 
         let qualityValue;
         switch (quality) {
             case 'high':
-                qualityValue = 0.9;
+                qualityValue = 0.85;
                 break;
             case 'medium':
-                qualityValue = 0.7;
+                qualityValue = 0.6;
                 break;
             case 'low':
-                qualityValue = 0.5;
+                qualityValue = 0.4;
                 break;
             default:
-                qualityValue = 0.7;
+                qualityValue = 0.6;
         }
 
         cheatingDaddy.setStatus('Analyzing screen...');
