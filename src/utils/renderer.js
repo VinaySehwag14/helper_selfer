@@ -525,87 +525,181 @@ async function captureManualScreenshot(imageQuality = null) {
 
     if (!mediaStream) {
         console.error('No media stream available');
+        cheatingDaddy.setStatus('Error: No screen capture active');
+        cheatingDaddy.addNewResponse('**Error:** Screen capture is not active. Please start a session first to enable the Analyze Screen feature.');
         return;
     }
 
-    // Lazy init of video element
-    if (!hiddenVideo) {
-        hiddenVideo = document.createElement('video');
-        hiddenVideo.srcObject = mediaStream;
-        hiddenVideo.muted = true;
-        hiddenVideo.playsInline = true;
-        await hiddenVideo.play();
-
-        await new Promise(resolve => {
-            if (hiddenVideo.readyState >= 2) return resolve();
-            hiddenVideo.onloadedmetadata = () => resolve();
-        });
-
-        // Lazy init of canvas based on video dimensions
-        offscreenCanvas = document.createElement('canvas');
-        offscreenCanvas.width = hiddenVideo.videoWidth;
-        offscreenCanvas.height = hiddenVideo.videoHeight;
-        offscreenContext = offscreenCanvas.getContext('2d');
-    }
-
-    // Check if video is ready
-    if (hiddenVideo.readyState < 2) {
-        console.warn('Video not ready yet, skipping screenshot');
+    // Check if mediaStream video track is still active
+    const videoTracks = mediaStream.getVideoTracks();
+    if (!videoTracks || videoTracks.length === 0 || videoTracks[0].readyState !== 'live') {
+        console.error('Video track not available or ended');
+        cheatingDaddy.setStatus('Error: Screen capture ended');
+        cheatingDaddy.addNewResponse('**Error:** Screen capture has ended. Please restart the session to enable the Analyze Screen feature.');
+        // Clean up stale video element
+        if (hiddenVideo) {
+            hiddenVideo.pause();
+            hiddenVideo.srcObject = null;
+            hiddenVideo = null;
+        }
+        offscreenCanvas = null;
+        offscreenContext = null;
         return;
     }
 
-    offscreenContext.drawImage(hiddenVideo, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+    // Show user feedback that capture is in progress
+    cheatingDaddy.setStatus('Capturing screen...');
 
-    let qualityValue;
-    switch (quality) {
-        case 'high':
-            qualityValue = 0.9;
-            break;
-        case 'medium':
-            qualityValue = 0.7;
-            break;
-        case 'low':
-            qualityValue = 0.5;
-            break;
-        default:
-            qualityValue = 0.7;
-    }
+    try {
+        // Re-initialize video if it doesn't exist or srcObject doesn't match current stream
+        if (!hiddenVideo || hiddenVideo.srcObject !== mediaStream) {
+            console.log('Initializing video element for screenshot...');
 
-    offscreenCanvas.toBlob(
-        async blob => {
-            if (!blob) {
-                console.error('Failed to create blob from canvas');
+            // Clean up old video if exists
+            if (hiddenVideo) {
+                hiddenVideo.pause();
+                hiddenVideo.srcObject = null;
+            }
+
+            hiddenVideo = document.createElement('video');
+            hiddenVideo.srcObject = mediaStream;
+            hiddenVideo.muted = true;
+            hiddenVideo.playsInline = true;
+
+            try {
+                await hiddenVideo.play();
+            } catch (playError) {
+                console.error('Failed to play video:', playError);
+                cheatingDaddy.setStatus('Error: Failed to capture screen');
+                cheatingDaddy.addNewResponse('**Error:** Failed to initialize screen capture. Please try again.');
                 return;
             }
 
-            const reader = new FileReader();
-            reader.onloadend = async () => {
-                const base64data = reader.result.split(',')[1];
+            // Wait for video to be ready with timeout
+            await new Promise((resolve, reject) => {
+                if (hiddenVideo.readyState >= 2) return resolve();
 
-                if (!base64data || base64data.length < 100) {
-                    console.error('Invalid base64 data generated');
+                const timeout = setTimeout(() => {
+                    reject(new Error('Video initialization timeout'));
+                }, 5000);
+
+                hiddenVideo.onloadedmetadata = () => {
+                    clearTimeout(timeout);
+                    resolve();
+                };
+
+                hiddenVideo.onerror = (e) => {
+                    clearTimeout(timeout);
+                    reject(new Error('Video error: ' + e.message));
+                };
+            });
+
+            // Lazy init of canvas based on video dimensions
+            offscreenCanvas = document.createElement('canvas');
+            offscreenCanvas.width = hiddenVideo.videoWidth;
+            offscreenCanvas.height = hiddenVideo.videoHeight;
+            offscreenContext = offscreenCanvas.getContext('2d');
+
+            console.log(`Video initialized: ${offscreenCanvas.width}x${offscreenCanvas.height}`);
+        }
+
+        // Check if video is ready, with retry logic
+        let retries = 0;
+        const maxRetries = 3;
+        while (hiddenVideo.readyState < 2 && retries < maxRetries) {
+            console.log(`Video not ready (state: ${hiddenVideo.readyState}), waiting... (attempt ${retries + 1}/${maxRetries})`);
+            await new Promise(resolve => setTimeout(resolve, 200));
+            retries++;
+        }
+
+        if (hiddenVideo.readyState < 2) {
+            console.error('Video not ready after retries, readyState:', hiddenVideo.readyState);
+            cheatingDaddy.setStatus('Error: Video not ready');
+            cheatingDaddy.addNewResponse('**Error:** Screen capture video is not ready. Please try again in a moment.');
+            return;
+        }
+
+        // Ensure canvas dimensions are valid
+        if (offscreenCanvas.width === 0 || offscreenCanvas.height === 0) {
+            offscreenCanvas.width = hiddenVideo.videoWidth || 1920;
+            offscreenCanvas.height = hiddenVideo.videoHeight || 1080;
+            console.log(`Canvas resized to: ${offscreenCanvas.width}x${offscreenCanvas.height}`);
+        }
+
+        offscreenContext.drawImage(hiddenVideo, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+
+        let qualityValue;
+        switch (quality) {
+            case 'high':
+                qualityValue = 0.9;
+                break;
+            case 'medium':
+                qualityValue = 0.7;
+                break;
+            case 'low':
+                qualityValue = 0.5;
+                break;
+            default:
+                qualityValue = 0.7;
+        }
+
+        cheatingDaddy.setStatus('Analyzing screen...');
+
+        offscreenCanvas.toBlob(
+            async blob => {
+                if (!blob) {
+                    console.error('Failed to create blob from canvas');
+                    cheatingDaddy.setStatus('Error: Failed to capture');
+                    cheatingDaddy.addNewResponse('**Error:** Failed to capture screen image. Please try again.');
                     return;
                 }
 
-                // Send image with prompt to HTTP API (response streams via IPC events)
-                const result = await ipcRenderer.invoke('send-image-content', {
-                    data: base64data,
-                    prompt: MANUAL_SCREENSHOT_PROMPT,
-                });
+                const reader = new FileReader();
+                reader.onloadend = async () => {
+                    const base64data = reader.result.split(',')[1];
 
-                if (result.success) {
-                    console.log(`Image response completed from ${result.model}`);
-                    // Response already displayed via streaming events (new-response/update-response)
-                } else {
-                    console.error('Failed to get image response:', result.error);
-                    cheatingDaddy.addNewResponse(`Error: ${result.error}`);
-                }
-            };
-            reader.readAsDataURL(blob);
-        },
-        'image/jpeg',
-        qualityValue
-    );
+                    if (!base64data || base64data.length < 100) {
+                        console.error('Invalid base64 data generated, length:', base64data?.length);
+                        cheatingDaddy.setStatus('Error: Invalid capture');
+                        cheatingDaddy.addNewResponse('**Error:** Screen capture produced invalid data. Please try again.');
+                        return;
+                    }
+
+                    console.log(`Sending screenshot to AI (${Math.round(base64data.length / 1024)}KB)...`);
+
+                    // Send image with prompt to HTTP API (response streams via IPC events)
+                    const result = await ipcRenderer.invoke('send-image-content', {
+                        data: base64data,
+                        prompt: MANUAL_SCREENSHOT_PROMPT,
+                    });
+
+                    if (result.success) {
+                        console.log(`Image response completed from ${result.model}`);
+                        cheatingDaddy.setStatus('Listening...');
+                        // Response already displayed via streaming events (new-response/update-response)
+                    } else {
+                        console.error('Failed to get image response:', result.error);
+                        cheatingDaddy.setStatus('Error analyzing screen');
+                        cheatingDaddy.addNewResponse(`**Error:** ${result.error}`);
+                    }
+                };
+
+                reader.onerror = (e) => {
+                    console.error('FileReader error:', e);
+                    cheatingDaddy.setStatus('Error: Failed to read capture');
+                    cheatingDaddy.addNewResponse('**Error:** Failed to process screen capture. Please try again.');
+                };
+
+                reader.readAsDataURL(blob);
+            },
+            'image/jpeg',
+            qualityValue
+        );
+    } catch (error) {
+        console.error('Error in captureManualScreenshot:', error);
+        cheatingDaddy.setStatus('Error capturing screen');
+        cheatingDaddy.addNewResponse(`**Error:** ${error.message || 'Failed to capture screen'}. Please try again.`);
+    }
 }
 
 // Expose functions to global scope for external access

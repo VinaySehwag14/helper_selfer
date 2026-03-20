@@ -331,7 +331,7 @@ export class AssistantView extends LitElement {
         this.responses = [];
         this.currentResponseIndex = -1;
         this.selectedProfile = 'interview';
-        this.onSendText = () => {};
+        this.onSendText = () => { };
         this.flashCount = 0;
         this.flashLiteCount = 0;
     }
@@ -539,10 +539,22 @@ export class AssistantView extends LitElement {
     }
 
     async handleScreenAnswer() {
+        console.log('handleScreenAnswer called, captureManualScreenshot available:', !!window.captureManualScreenshot);
+
         if (window.captureManualScreenshot) {
-            window.captureManualScreenshot();
-            // Reload limits after a short delay to catch the update
-            setTimeout(() => this.loadLimits(), 1000);
+            try {
+                await window.captureManualScreenshot();
+                // Reload limits after a short delay to catch the update
+                setTimeout(() => this.loadLimits(), 1000);
+            } catch (error) {
+                console.error('Error in captureManualScreenshot:', error);
+            }
+        } else {
+            console.error('captureManualScreenshot not available on window');
+            // Check if cheatingDaddy is available to show error
+            if (window.cheatingDaddy) {
+                window.cheatingDaddy.addNewResponse('**Error:** Screen capture function not available. Please restart the app.');
+            }
         }
     }
 

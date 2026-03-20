@@ -143,7 +143,16 @@ async function getEnabledTools() {
     const tools = [];
 
     // Check if Google Search is enabled (default: true)
-    const googleSearchEnabled = await getStoredSetting('googleSearchEnabled', 'true');
+    // Check if Google Search is enabled (default: true)
+    let googleSearchEnabled = 'true';
+    if (global.settingsCache && global.settingsCache.googleSearchEnabled !== undefined) {
+        googleSearchEnabled = global.settingsCache.googleSearchEnabled;
+    } else {
+        googleSearchEnabled = await getStoredSetting('googleSearchEnabled', 'true');
+        // Initialize cache if needed
+        if (!global.settingsCache) global.settingsCache = {};
+        global.settingsCache.googleSearchEnabled = googleSearchEnabled;
+    }
     console.log('Google Search enabled:', googleSearchEnabled);
 
     if (googleSearchEnabled === 'true') {
@@ -195,16 +204,16 @@ function hasGroqKey() {
     return key && key.trim() != ''
 }
 
-function trimConversationHistoryForGemma(history, maxChars=42000) {
-    if(!history || history.length === 0) return [];
+function trimConversationHistoryForGemma(history, maxChars = 42000) {
+    if (!history || history.length === 0) return [];
     let totalChars = 0;
     const trimmed = [];
 
-    for(let i = history.length - 1; i >= 0; i--) {
+    for (let i = history.length - 1; i >= 0; i--) {
         const turn = history[i];
         const turnChars = (turn.content || '').length;
 
-        if(totalChars + turnChars > maxChars) break;
+        if (totalChars + turnChars > maxChars) break;
         totalChars += turnChars;
         trimmed.unshift(turn);
     }
@@ -224,6 +233,16 @@ async function sendToGroq(transcription) {
 
     if (!transcription || transcription.trim() === '') {
         console.log('Empty transcription, skipping Groq');
+        return;
+    }
+
+    // Noise filtering: Ignore very short transcriptions that are likely background noise
+    // "Ok", "Yeah", "Um" are often less than 50ms or just a few chars.
+    // However, some valid answers like "Yes" or "No" are short.
+    // Let's use a threshold of 5 chars for now to be safe against random noise,
+    // or check if it matches common noise patterns.
+    if (transcription.trim().length < 5) {
+        console.log(`Skipping short transcription (noise candidate): "${transcription}"`);
         return;
     }
 
@@ -346,6 +365,12 @@ async function sendToGemma(transcription) {
         return;
     }
 
+    // Noise filtering
+    if (transcription.trim().length < 5) {
+        console.log(`Skipping short transcription (noise candidate): "${transcription}"`);
+        return;
+    }
+
     console.log('Sending to Gemma:', transcription.substring(0, 100) + '...');
 
     groqConversationHistory.push({
@@ -431,6 +456,8 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     if (!isReconnect) {
         sessionParams = { apiKey, customPrompt, profile, language };
         reconnectAttempts = 0;
+        // Invalidate settings cache on new session to ensure fresh settings
+        global.settingsCache = {};
     }
 
     const client = new GoogleGenAI({
