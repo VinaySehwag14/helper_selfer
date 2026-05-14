@@ -74,7 +74,7 @@ export class AssistantView extends LitElement {
         }
 
         .response-container li {
-            margin: 0.3em 0;
+            margin: 0.5em 0;
         }
 
         .response-container blockquote {
@@ -298,6 +298,77 @@ export class AssistantView extends LitElement {
             height: calc(100% + 2px);
             pointer-events: none;
         }
+
+        /* ── Assistant Tabs ── */
+        .assistant-tabs {
+            display: flex;
+            background: var(--bg-elevated);
+            border-bottom: 1px solid var(--border);
+        }
+        .assistant-tab {
+            flex: 1;
+            padding: var(--space-sm) var(--space-sm);
+            text-align: center;
+            background: none;
+            border: none;
+            color: var(--text-muted);
+            cursor: pointer;
+            font-size: var(--font-size-sm);
+            font-weight: var(--font-weight-medium);
+            border-bottom: 2px solid transparent;
+            transition: color var(--transition), border-color var(--transition);
+        }
+        .assistant-tab:hover {
+            color: var(--text-primary);
+        }
+        .assistant-tab.active {
+            color: var(--text-primary);
+            border-bottom-color: var(--accent);
+        }
+        .context-area {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            padding: var(--space-xl);
+            background: var(--bg-app);
+            overflow-y: auto;
+        }
+        .context-header {
+            margin-bottom: var(--space-md);
+        }
+        .context-header h2 {
+            margin: 0 0 var(--space-xs) 0;
+            font-size: 1.2rem;
+            color: var(--text-primary);
+            font-weight: var(--font-weight-semibold);
+        }
+        .context-header p {
+            margin: 0;
+            color: var(--text-muted);
+            font-size: var(--font-size-sm);
+        }
+        .context-textarea {
+            flex: 1;
+            resize: none;
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            color: var(--text-primary);
+            padding: var(--space-md);
+            font-family: var(--font);
+            font-size: var(--font-size-sm);
+            margin-bottom: var(--space-lg);
+            outline: none;
+            transition: border-color var(--transition);
+            min-height: 200px;
+        }
+        .context-textarea:focus {
+            border-color: var(--accent);
+        }
+        .context-actions {
+            display: flex;
+            justify-content: flex-end;
+        }
     `;
 
     static properties = {
@@ -307,6 +378,8 @@ export class AssistantView extends LitElement {
         onSendText: { type: Function },
         shouldAnimateResponse: { type: Boolean },
         isAnalyzing: { type: Boolean, state: true },
+        activeTab: { type: String, state: true },
+        contextText: { type: String, state: true },
     };
 
     constructor() {
@@ -319,6 +392,33 @@ export class AssistantView extends LitElement {
         this.flashLiteCount = 0;
         this.isAnalyzing = false;
         this._animFrame = null;
+        this.activeTab = 'chat';
+        this.contextText = '';
+        this._loadContext();
+    }
+
+    async _loadContext() {
+        try {
+            if (window.cheatingDaddy && window.cheatingDaddy.storage) {
+                const prefs = await window.cheatingDaddy.storage.getPreferences();
+                this.contextText = prefs.customPrompt || '';
+            }
+        } catch (error) {
+            console.error('Error loading AI context:', error);
+        }
+    }
+
+    async _saveContext(e) {
+        this.contextText = e.target.value;
+        if (window.cheatingDaddy && window.cheatingDaddy.storage) {
+            await window.cheatingDaddy.storage.updatePreference('customPrompt', this.contextText);
+        }
+    }
+
+    async _sendContextToAI() {
+        const msg = `UPDATE CONTEXT / INTRODUCTION:\n${this.contextText}`;
+        await this.onSendText(msg);
+        this.activeTab = 'chat'; // Switch back to chat
     }
 
     getProfileNames() {
@@ -346,6 +446,18 @@ export class AssistantView extends LitElement {
                     breaks: true,
                     gfm: true,
                     sanitize: false,
+                    highlight: function(code, lang) {
+                        if (window.hljs && lang) {
+                            try {
+                                return window.hljs.highlight(code, { language: lang }).value;
+                            } catch (e) {
+                                return window.hljs.highlightAuto(code).value;
+                            }
+                        } else if (window.hljs) {
+                            return window.hljs.highlightAuto(code).value;
+                        }
+                        return code;
+                    }
                 });
                 let rendered = window.marked.parse(content);
                 rendered = this.wrapWordsInSpans(rendered);
@@ -460,9 +572,11 @@ export class AssistantView extends LitElement {
     async handleSendText() {
         const textInput = this.shadowRoot.querySelector('#textInput');
         if (textInput && textInput.value.trim()) {
-            const message = textInput.value.trim();
+            const rawMessage = textInput.value.trim();
             textInput.value = '';
-            await this.onSendText(message);
+            // Add priority prefix to ensure the LLM addresses the direct user query over background context
+            const priorityMessage = `[PRIORITY USER DIRECT INPUT - RESPOND IMMEDIATELY]: ${rawMessage}`;
+            await this.onSendText(priorityMessage);
         }
     }
 
@@ -652,8 +766,10 @@ export class AssistantView extends LitElement {
 
     updated(changedProperties) {
         super.updated(changedProperties);
-        if (changedProperties.has('responses') || changedProperties.has('currentResponseIndex')) {
-            this.updateResponseContent();
+        if (changedProperties.has('responses') || changedProperties.has('currentResponseIndex') || changedProperties.has('activeTab')) {
+            if (this.activeTab === 'chat') {
+                this.updateResponseContent();
+            }
         }
 
         if (changedProperties.has('isAnalyzing')) {
@@ -687,43 +803,68 @@ export class AssistantView extends LitElement {
         const hasMultipleResponses = this.responses.length > 1;
 
         return html`
-            <div class="response-container" id="responseContainer"></div>
-
-            ${hasMultipleResponses ? html`
-                <div class="response-nav">
-                    <button class="nav-btn" @click=${this.navigateToPreviousResponse} ?disabled=${this.currentResponseIndex <= 0} title="Previous response">
-                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
-                            <path fill-rule="evenodd" d="M11.78 5.22a.75.75 0 0 1 0 1.06L8.06 10l3.72 3.72a.75.75 0 1 1-1.06 1.06l-4.25-4.25a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0Z" clip-rule="evenodd" />
-                        </svg>
-                    </button>
-                    <span class="response-counter">${this.currentResponseIndex + 1} of ${this.responses.length}</span>
-                    <button class="nav-btn" @click=${this.navigateToNextResponse} ?disabled=${this.currentResponseIndex >= this.responses.length - 1} title="Next response">
-                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
-                            <path fill-rule="evenodd" d="M8.22 5.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06-1.06L11.94 10 8.22 6.28a.75.75 0 0 1 0-1.06Z" clip-rule="evenodd" />
-                        </svg>
-                    </button>
-                </div>
-            ` : ''}
-
-            <div class="input-bar">
-                <div class="input-bar-inner">
-                    <input
-                        type="text"
-                        id="textInput"
-                        placeholder="Type a message..."
-                        @keydown=${this.handleTextKeydown}
-                    />
-                </div>
-                <button class="analyze-btn ${this.isAnalyzing ? 'analyzing' : ''}" @click=${this.handleScreenAnswer}>
-                    <canvas class="analyze-canvas"></canvas>
-                    <span class="analyze-btn-content">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24">
-                            <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 3v7h6l-8 11v-7H5z" />
-                        </svg>
-                        Analyze Screen
-                    </span>
-                </button>
+            <div class="assistant-tabs">
+                <button class="assistant-tab ${this.activeTab === 'chat' ? 'active' : ''}" @click=${() => this.activeTab = 'chat'}>Live Session</button>
+                <button class="assistant-tab ${this.activeTab === 'context' ? 'active' : ''}" @click=${() => this.activeTab = 'context'}>My Context / Intro</button>
             </div>
+
+            ${this.activeTab === 'chat' ? html`
+                <div class="response-container" id="responseContainer"></div>
+
+                ${hasMultipleResponses ? html`
+                    <div class="response-nav">
+                        <button class="nav-btn" @click=${this.navigateToPreviousResponse} ?disabled=${this.currentResponseIndex <= 0} title="Previous response">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M11.78 5.22a.75.75 0 0 1 0 1.06L8.06 10l3.72 3.72a.75.75 0 1 1-1.06 1.06l-4.25-4.25a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0Z" clip-rule="evenodd" />
+                            </svg>
+                        </button>
+                        <span class="response-counter">${this.currentResponseIndex + 1} of ${this.responses.length}</span>
+                        <button class="nav-btn" @click=${this.navigateToNextResponse} ?disabled=${this.currentResponseIndex >= this.responses.length - 1} title="Next response">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M8.22 5.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06-1.06L11.94 10 8.22 6.28a.75.75 0 0 1 0-1.06Z" clip-rule="evenodd" />
+                            </svg>
+                        </button>
+                    </div>
+                ` : ''}
+
+                <div class="input-bar">
+                    <div class="input-bar-inner">
+                        <input
+                            type="text"
+                            id="textInput"
+                            placeholder="Type a message..."
+                            @keydown=${this.handleTextKeydown}
+                        />
+                    </div>
+                    <button class="analyze-btn ${this.isAnalyzing ? 'analyzing' : ''}" @click=${this.handleScreenAnswer}>
+                        <canvas class="analyze-canvas"></canvas>
+                        <span class="analyze-btn-content">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24">
+                                <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 3v7h6l-8 11v-7H5z" />
+                            </svg>
+                            Analyze Screen
+                        </span>
+                    </button>
+                </div>
+            ` : html`
+                <div class="context-area">
+                    <div class="context-header">
+                        <h2>My Context / Introduction</h2>
+                        <p>Add your introduction, resume details, or any context you want the AI to remember. If you update this during the interview, click "Send to AI" to push the update natively.</p>
+                    </div>
+                    <textarea class="context-textarea" placeholder="Paste your resume or introduction here..." .value=${this.contextText} @input=${this._saveContext}></textarea>
+                    <div class="context-actions">
+                        <button class="analyze-btn" @click=${this._sendContextToAI}>
+                            <span class="analyze-btn-content">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24">
+                                    <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M22 2L11 13M22 2l-7 20l-4-9l-9-4l20-7z" />
+                                </svg>
+                                Send to AI
+                            </span>
+                        </button>
+                    </div>
+                </div>
+            `}
         `;
     }
 }

@@ -3,8 +3,22 @@ const { BrowserWindow, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
 const { getSystemPrompt } = require('./prompts');
-const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, incrementCharUsage, getModelForToday } = require('../storage');
+const {
+    getAvailableModel,
+    getLiveModel,
+    incrementLimitCount,
+    getApiKey,
+    getGroqApiKey,
+    getPreferences,
+    incrementCharUsage,
+    getModelForToday,
+} = require('../storage');
 const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
+const {
+    buildResponseTranscript,
+    formatSpeakerResults: formatSpeakerResultsWithAudioMode,
+    isCandidateOnlyTranscript,
+} = require('./transcription');
 
 // Lazy-loaded to avoid circular dependency (localai.js imports from gemini.js)
 let _localai = null;
@@ -22,22 +36,26 @@ let groqConversationHistory = [];
 // Conversation tracking variables
 let currentSessionId = null;
 let currentTranscription = '';
+let transcriptionDebounceTimer = null;
 let conversationHistory = [];
 let screenAnalysisHistory = [];
 let currentProfile = null;
 let currentCustomPrompt = null;
 let isInitializingSession = false;
 let currentSystemPrompt = null;
+const DEFAULT_GENERATION_MODEL = 'gemini-2.5-flash-lite';
+const GENERATION_HISTORY_CHAR_LIMIT = 4000;
+const RESPONSE_DEBOUNCE_MS = 180;
+const MAX_RESPONSE_TOKENS = 1024;
+const LIVE_TRANSCRIPTION_SYSTEM_PROMPT = `You are a realtime transcription engine.
+
+Only transcribe incoming speech accurately.
+Do not answer questions.
+Do not provide coaching, explanations, or conversational replies.
+Do not generate assistant output beyond transcription-related processing.`;
 
 function formatSpeakerResults(results) {
-    let text = '';
-    for (const result of results) {
-        if (result.transcript && result.speakerId) {
-            const speakerLabel = result.speakerId === 1 ? 'Interviewer' : 'Candidate';
-            text += `[${speakerLabel}]: ${result.transcript}\n`;
-        }
-    }
-    return text;
+    return formatSpeakerResultsWithAudioMode(results, getCurrentAudioMode());
 }
 
 module.exports.formatSpeakerResults = formatSpeakerResults;
@@ -45,14 +63,16 @@ module.exports.formatSpeakerResults = formatSpeakerResults;
 // Audio capture variables
 let systemAudioProc = null;
 let messageBuffer = '';
-
+let systemAudioRestartCount = 0;
+const MAX_AUDIO_RESTARTS = 5;
+let currentGeminiSessionRef = null; // Store reference for auto-restart
 
 // Reconnection variables
 let isUserClosing = false;
 let sessionParams = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 3;
-const RECONNECT_DELAY = 2000;
+let isSessionReconnecting = false;
+const MAX_RECONNECT_ATTEMPTS = 5;
 
 function sendToRenderer(channel, data) {
     const windows = BrowserWindow.getAllWindows();
@@ -78,7 +98,7 @@ function buildContextMessage() {
 // Conversation management functions
 function initializeNewSession(profile = null, customPrompt = null) {
     currentSessionId = Date.now().toString();
-    currentTranscription = '';
+    clearCurrentTranscriptionState();
     conversationHistory = [];
     screenAnalysisHistory = [];
     groqConversationHistory = [];
@@ -150,23 +170,55 @@ function getCurrentSessionData() {
     };
 }
 
+function getCurrentAudioMode() {
+    try {
+        return getPreferences().audioMode || 'speaker_only';
+    } catch (error) {
+        console.warn('Falling back to speaker_only audio mode:', error.message);
+        return 'speaker_only';
+    }
+}
+
+function clearCurrentTranscriptionState() {
+    currentTranscription = '';
+    messageBuffer = '';
+
+    if (transcriptionDebounceTimer) {
+        clearTimeout(transcriptionDebounceTimer);
+        transcriptionDebounceTimer = null;
+    }
+}
+
+function normalizeBooleanPreference(value, defaultValue = false) {
+    if (value === undefined || value === null) return defaultValue;
+    if (typeof value === 'string') return value === 'true';
+    return Boolean(value);
+}
+
+function isNonRecoverableSessionClose(reason) {
+    const normalizedReason = (reason || '').toLowerCase();
+
+    return (
+        normalizedReason.includes('cannot extract voices from a non-audio request') ||
+        normalizedReason.includes('invalid frame payload data') ||
+        normalizedReason.includes('invalid payload')
+    );
+}
+
 async function getEnabledTools() {
     const tools = [];
 
-    // Check if Google Search is enabled (default: true)
-    // Check if Google Search is enabled (default: true)
-    let googleSearchEnabled = 'true';
+    let googleSearchEnabled = false;
     if (global.settingsCache && global.settingsCache.googleSearchEnabled !== undefined) {
-        googleSearchEnabled = global.settingsCache.googleSearchEnabled;
+        googleSearchEnabled = normalizeBooleanPreference(global.settingsCache.googleSearchEnabled, false);
     } else {
-        googleSearchEnabled = await getStoredSetting('googleSearchEnabled', 'true');
-        // Initialize cache if needed
+        googleSearchEnabled = normalizeBooleanPreference(getPreferences().googleSearchEnabled, false);
         if (!global.settingsCache) global.settingsCache = {};
         global.settingsCache.googleSearchEnabled = googleSearchEnabled;
     }
     console.log('Google Search enabled:', googleSearchEnabled);
 
-    if (googleSearchEnabled === 'true') {
+    if (googleSearchEnabled) {
         tools.push({ googleSearch: {} });
         console.log('Added Google Search tool');
     } else {
@@ -235,6 +287,28 @@ function stripThinkingTags(text) {
     return text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 }
 
+function getSafeGenerationModel() {
+    const model = getAvailableModel();
+
+    // Native audio preview models are for Live API sessions, not generateContent().
+    if (typeof model === 'string' && model.includes('native-audio-preview')) {
+        console.warn(`Generation model ${model} is not valid for generateContent(). Falling back to ${DEFAULT_GENERATION_MODEL}.`);
+        return DEFAULT_GENERATION_MODEL;
+    }
+
+    return model || DEFAULT_GENERATION_MODEL;
+}
+
+function isUnsupportedGenerateContentModelError(error) {
+    const message = `${error?.message || ''} ${error?.cause || ''}`.toLowerCase();
+
+    return (
+        message.includes('not supported for generatecontent') ||
+        message.includes('is not found for api version') ||
+        message.includes('native-audio-preview')
+    );
+}
+
 async function sendToGroq(transcription) {
     const groqApiKey = getGroqApiKey();
     if (!groqApiKey) {
@@ -247,15 +321,7 @@ async function sendToGroq(transcription) {
         return;
     }
 
-    // Noise filtering: Ignore very short transcriptions that are likely background noise
-    // "Ok", "Yeah", "Um" are often less than 50ms or just a few chars.
-    // However, some valid answers like "Yes" or "No" are short.
-    // Let's use a threshold of 5 chars for now to be safe against random noise,
-    // or check if it matches common noise patterns.
-    if (transcription.trim().length < 5) {
-        console.log(`Skipping short transcription (noise candidate): "${transcription}"`);
-        return;
-    }
+    // Noise filtering is already handled in the main message loop.
 
     const modelToUse = getModelForToday();
     if (!modelToUse) {
@@ -376,11 +442,7 @@ async function sendToGemma(transcription) {
         return;
     }
 
-    // Noise filtering
-    if (transcription.trim().length < 5) {
-        console.log(`Skipping short transcription (noise candidate): "${transcription}"`);
-        return;
-    }
+    // Noise filtering is already handled in the main message loop.
 
     console.log('Sending to Gemma:', transcription.substring(0, 100) + '...');
 
@@ -389,7 +451,7 @@ async function sendToGemma(transcription) {
         content: transcription.trim()
     });
 
-    const trimmedHistory = trimConversationHistoryForGemma(groqConversationHistory, 42000);
+    const trimmedHistory = trimConversationHistoryForGemma(groqConversationHistory, GENERATION_HISTORY_CHAR_LIMIT);
 
     try {
         const ai = new GoogleGenAI({ apiKey: apiKey });
@@ -400,16 +462,38 @@ async function sendToGemma(transcription) {
         }));
 
         const systemPrompt = currentSystemPrompt || 'You are a helpful assistant.';
-        const messagesWithSystem = [
-            { role: 'user', parts: [{ text: systemPrompt }] },
-            { role: 'model', parts: [{ text: 'Understood. I will follow these instructions.' }] },
-            ...messages
-        ];
 
-        const response = await ai.models.generateContentStream({
-            model: 'gemma-3-27b-it',
-            contents: messagesWithSystem,
-        });
+        const model = getSafeGenerationModel();
+        let resolvedModel = model;
+        let response;
+
+        try {
+            response = await ai.models.generateContentStream({
+                model: model,
+                contents: messages,
+                config: {
+                    systemInstruction: { parts: [{ text: systemPrompt }] },
+                    maxOutputTokens: MAX_RESPONSE_TOKENS,
+                    thinkingConfig: { thinkingBudget: 0 },
+                }
+            });
+        } catch (error) {
+            if (model !== DEFAULT_GENERATION_MODEL && isUnsupportedGenerateContentModelError(error)) {
+                console.warn(`Retrying generateContentStream with fallback model ${DEFAULT_GENERATION_MODEL} after ${model} failed.`);
+                resolvedModel = DEFAULT_GENERATION_MODEL;
+                response = await ai.models.generateContentStream({
+                    model: DEFAULT_GENERATION_MODEL,
+                    contents: messages,
+                    config: {
+                        systemInstruction: { parts: [{ text: systemPrompt }] },
+                        maxOutputTokens: MAX_RESPONSE_TOKENS,
+                        thinkingConfig: { thinkingBudget: 0 },
+                    }
+                });
+            } else {
+                throw error;
+            }
+        }
 
         let fullText = '';
         let isFirst = true;
@@ -428,7 +512,7 @@ async function sendToGemma(transcription) {
         const inputChars = systemPromptChars + historyChars;
         const outputChars = fullText.length;
 
-        incrementCharUsage('gemini', 'gemma-3-27b-it', inputChars + outputChars);
+        incrementCharUsage('gemini', resolvedModel, inputChars + outputChars);
 
         if (fullText.trim()) {
             groqConversationHistory.push({
@@ -443,12 +527,52 @@ async function sendToGemma(transcription) {
             saveConversationTurn(transcription, fullText);
         }
 
-        console.log('Gemma response completed');
+        console.log(`Gemma response completed (${resolvedModel})`);
         sendToRenderer('update-status', 'Listening...');
 
     } catch (error) {
         console.error('Error calling Gemma API:', error);
+        
+        // Fallback to Groq if we hit rate limits (429)
+        const errorMessage = (error.message || '').toString();
+        if (error.status === 429 || errorMessage.includes('429') || errorMessage.includes('quota')) {
+            console.log('Gemini quota exceeded. Falling back to Groq...');
+            if (hasGroqKey()) {
+                sendToRenderer('update-status', 'Gemini limit reached. Falling back to Groq...');
+                return sendToGroq(transcription);
+            }
+        }
+        
         sendToRenderer('update-status', 'Gemma error: ' + error.message);
+    }
+}
+
+async function triggerResponse(source) {
+    if (currentTranscription.trim() === '') return;
+
+    const transcriptionToProcess = currentTranscription;
+    clearCurrentTranscriptionState();
+
+    const cleaned = buildResponseTranscript(transcriptionToProcess, {
+        profile: currentProfile || 'interview',
+    });
+    const isOnlyCandidate = isCandidateOnlyTranscript(transcriptionToProcess, {
+        profile: currentProfile || 'interview',
+    });
+
+    if (cleaned.length >= 3 && !isOnlyCandidate) {
+        console.log(`[Latency Trace] 🚀 Trigger [${source}] - Dispatching interview response...`);
+        sendToRenderer('update-status', 'Generating response...');
+        if (getApiKey()) {
+            sendToGemma(cleaned);
+        } else if (hasGroqKey()) {
+            sendToGroq(cleaned);
+        } else {
+            console.log('No AI API keys configured for dual-hop');
+        }
+    } else {
+        const reason = isOnlyCandidate ? 'candidate-only audio' : 'noise-only transcription';
+        console.log(`[Latency Trace] ⏭️ Skipping [${source}]: ${reason}`);
     }
 }
 
@@ -477,7 +601,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
         httpOptions: { apiVersion: 'v1alpha' },
     });
 
-    // Get enabled tools first to determine Google Search status
+    // Only the generation path needs search/tools. The Live session is transcription-only.
     const enabledTools = await getEnabledTools();
     const googleSearchEnabled = enabledTools.some(tool => tool.googleSearch);
 
@@ -490,49 +614,67 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     }
 
     try {
+        const model = getLiveModel();
+        console.log(`Initializing Live session with model: ${model}`);
+
         const session = await client.live.connect({
-            model: 'gemini-2.5-flash-native-audio-preview-09-2025',
+            model: model,
             callbacks: {
                 onopen: function () {
                     sendToRenderer('update-status', 'Live session connected');
                 },
                 onmessage: function (message) {
                     console.log('----------------', message);
+                    let newTextAdded = false;
 
-                    // Handle input transcription (what was spoken)
+                    // 1. Capture speech and buffer it for the fast-interp trigger
                     if (message.serverContent?.inputTranscription?.results) {
-                        currentTranscription += formatSpeakerResults(message.serverContent.inputTranscription.results);
+                        const resultsText = formatSpeakerResults(message.serverContent.inputTranscription.results);
+                        if (resultsText) {
+                            currentTranscription += resultsText;
+                            newTextAdded = true;
+                        }
                     } else if (message.serverContent?.inputTranscription?.text) {
-                        const text = message.serverContent.inputTranscription.text;
-                        if (text.trim() !== '') {
-                            currentTranscription += text;
+                        const textChunk = message.serverContent.inputTranscription.text;
+                        if (textChunk.trim() !== '') {
+                            // Only add prefix if it doesn't already have one from diarization
+                            const prefix = textChunk.includes('[')
+                                ? ''
+                                : getCurrentAudioMode() === 'mic_only'
+                                  ? '[Candidate]: '
+                                  : '[Interviewer]: ';
+                            currentTranscription += `${prefix}${textChunk}\n`;
+                            newTextAdded = true;
                         }
                     }
 
-                    // DISABLED: Gemini's outputTranscription - using Groq for faster responses instead
-                    // if (message.serverContent?.outputTranscription?.text) { ... }
-
-                    if (message.serverContent?.generationComplete) {
-                        if (currentTranscription.trim() !== '') {
-                            if (hasGroqKey()) {
-                                sendToGroq(currentTranscription);
-                            } else {
-                                sendToGemma(currentTranscription);
-                            }
-                            currentTranscription = '';
-                        }
-                        messageBuffer = '';
+                    // 2. Clear current context on interruption (barge-in)
+                    if (message.serverContent?.interrupted) {
+                        console.log('[Latency Trace] ⚠️ Interrupted - resetting buffer');
+                        clearCurrentTranscriptionState();
                     }
 
+                    // 3. FAST-TRIGGER: If we have new text, wait only 700ms of silence before asking Groq
+                    if (newTextAdded && currentTranscription.trim() !== '') {
+                        if (transcriptionDebounceTimer) clearTimeout(transcriptionDebounceTimer);
+                        
+                        transcriptionDebounceTimer = setTimeout(() => {
+                            triggerResponse('Debounce');
+                        }, RESPONSE_DEBOUNCE_MS);
+                    }
+
+                    // 4. HARD-TRIGGER: On turn completion
                     if (message.serverContent?.turnComplete) {
+                        triggerResponse('TurnComplete');
                         sendToRenderer('update-status', 'Listening...');
                     }
                 },
+
                 onerror: function (e) {
                     console.log('Session error:', e.message);
                     sendToRenderer('update-status', 'Error: ' + e.message);
                 },
-                onclose: function (e) {
+                onclose: async function (e) {
                     console.log('Session closed:', e.reason);
 
                     // Don't reconnect if user intentionally closed
@@ -542,9 +684,23 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                         return;
                     }
 
+                    if (isNonRecoverableSessionClose(e.reason)) {
+                        sessionParams = null;
+                        sendToRenderer('update-status', 'Session config error');
+                        sendToRenderer('reconnect-failed', {
+                            message: 'Gemini Live rejected the session config. I stopped auto-retrying because this is not a network issue.',
+                        });
+                        return;
+                    }
+
                     // Attempt reconnection
                     if (sessionParams && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-                        attemptReconnect();
+                        isSessionReconnecting = true;
+                        try {
+                            await attemptReconnect();
+                        } finally {
+                            isSessionReconnecting = false;
+                        }
                     } else {
                         sendToRenderer('update-status', 'Session closed');
                     }
@@ -552,9 +708,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
             },
             config: {
                 responseModalities: [Modality.AUDIO],
-                proactivity: { proactiveAudio: true },
-                outputAudioTranscription: {},
-                tools: enabledTools,
+                tools: [],
                 // Enable speaker diarization
                 inputAudioTranscription: {
                     enableSpeakerDiarization: true,
@@ -564,7 +718,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                 contextWindowCompression: { slidingWindow: {} },
                 speechConfig: { languageCode: language === 'en-IN' ? 'en-US' : language },
                 systemInstruction: {
-                    parts: [{ text: systemPrompt }],
+                    parts: [{ text: LIVE_TRANSCRIPTION_SYSTEM_PROMPT }],
                 },
             },
         });
@@ -589,14 +743,15 @@ async function attemptReconnect() {
     console.log(`Reconnection attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
 
     // Clear stale buffers
-    messageBuffer = '';
-    currentTranscription = '';
+    clearCurrentTranscriptionState();
     // Don't reset groqConversationHistory to preserve context across reconnects
 
     sendToRenderer('update-status', `Reconnecting... (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
 
     // Wait before attempting
-    await new Promise(resolve => setTimeout(resolve, RECONNECT_DELAY));
+    const delay = Math.min(1000 * Math.pow(2, reconnectAttempts - 1), 30000);
+    console.log(`Waiting ${delay}ms before reconnect attempt ${reconnectAttempts}`);
+    await new Promise(resolve => setTimeout(resolve, delay));
 
     try {
         const session = await initializeGeminiSession(
@@ -639,7 +794,7 @@ async function attemptReconnect() {
     // Max attempts reached - notify frontend
     console.log('Max reconnection attempts reached');
     sendToRenderer('reconnect-failed', {
-        message: 'Tried 3 times to reconnect. Must be upstream/network issues. Try restarting or download updated app from site.',
+        message: `Tried ${MAX_RECONNECT_ATTEMPTS} times to reconnect. This looks like a network or upstream issue. Please restart the session and try again.`,
     });
     sessionParams = null;
     return false;
@@ -676,13 +831,19 @@ function killExistingSystemAudioDump() {
     });
 }
 
-async function startMacOSAudioCapture(geminiSessionRef) {
+async function startMacOSAudioCapture(geminiSessionRef, attempt = 1) {
     if (process.platform !== 'darwin') return false;
+
+    // Store ref for auto-restart and reset counter on fresh start if it's the first attempt
+    if (attempt === 1) {
+        currentGeminiSessionRef = geminiSessionRef;
+        systemAudioRestartCount = 0;
+    }
 
     // Kill any existing SystemAudioDump processes first
     await killExistingSystemAudioDump();
 
-    console.log('Starting macOS audio capture with SystemAudioDump...');
+    console.log(`Starting macOS audio capture with SystemAudioDump (attempt ${attempt})...`);
 
     const { app } = require('electron');
     const path = require('path');
@@ -693,8 +854,6 @@ async function startMacOSAudioCapture(geminiSessionRef) {
     } else {
         systemAudioPath = path.join(__dirname, '../assets', 'SystemAudioDump');
     }
-
-    console.log('SystemAudioDump path:', systemAudioPath);
 
     const spawnOptions = {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -719,8 +878,15 @@ async function startMacOSAudioCapture(geminiSessionRef) {
     const CHUNK_SIZE = SAMPLE_RATE * BYTES_PER_SAMPLE * CHANNELS * CHUNK_DURATION;
 
     let audioBuffer = Buffer.alloc(0);
+    let hasReceivedData = false;
+    let startupErrorInfo = '';
 
     systemAudioProc.stdout.on('data', data => {
+        if (!hasReceivedData) {
+            hasReceivedData = true;
+            console.log('SystemAudioDump: started receiving audio data stream');
+        }
+        
         audioBuffer = Buffer.concat([audioBuffer, data]);
 
         while (audioBuffer.length >= CHUNK_SIZE) {
@@ -739,7 +905,6 @@ async function startMacOSAudioCapture(geminiSessionRef) {
             }
 
             if (process.env.DEBUG_AUDIO) {
-                console.log(`Processed audio chunk: ${chunk.length} bytes`);
                 saveDebugAudio(monoChunk, 'system_audio');
             }
         }
@@ -751,12 +916,36 @@ async function startMacOSAudioCapture(geminiSessionRef) {
     });
 
     systemAudioProc.stderr.on('data', data => {
-        console.error('SystemAudioDump stderr:', data.toString());
+        const errorMsg = data.toString();
+        console.error('SystemAudioDump stderr:', errorMsg);
+        startupErrorInfo += errorMsg;
     });
 
-    systemAudioProc.on('close', code => {
+    systemAudioProc.on('close', async (code) => {
         console.log('SystemAudioDump process closed with code:', code);
         systemAudioProc = null;
+
+        // If it failed to start, check if we should retry for "No displays found" error
+        if (!hasReceivedData && startupErrorInfo.includes('-3815') && attempt < 5) {
+            console.log(`Retrying macOS audio capture (attempt ${attempt + 1}) due to NoDisplaysFound error (-3815)...`);
+            setTimeout(async () => {
+                await startMacOSAudioCapture(geminiSessionRef, attempt + 1);
+            }, 2000); // Increased delay to 2s
+            return;
+        }
+
+        // Auto-restart if the stream died unexpectedly (not user-initiated)
+        if (!isUserClosing && !isSessionReconnecting && currentGeminiSessionRef && systemAudioRestartCount < MAX_AUDIO_RESTARTS) {
+            systemAudioRestartCount++;
+            console.log(`SystemAudioDump died unexpectedly, auto-restarting (${systemAudioRestartCount}/${MAX_AUDIO_RESTARTS})...`);
+            sendToRenderer('update-status', `Audio stream restarting...`);
+            setTimeout(async () => {
+                await restartSystemAudioDump(currentGeminiSessionRef);
+            }, 1000);
+        } else if (systemAudioRestartCount >= MAX_AUDIO_RESTARTS) {
+            console.error('Max SystemAudioDump restart attempts reached');
+            sendToRenderer('update-status', 'Audio error - check Screen Recording permission');
+        }
     });
 
     systemAudioProc.on('error', err => {
@@ -780,11 +969,23 @@ function convertStereoToMono(stereoBuffer) {
 }
 
 function stopMacOSAudioCapture() {
+    currentGeminiSessionRef = null; // Prevent auto-restart on intentional stop
     if (systemAudioProc) {
         console.log('Stopping SystemAudioDump...');
         systemAudioProc.kill('SIGTERM');
         systemAudioProc = null;
     }
+}
+
+async function restartSystemAudioDump(geminiSessionRef) {
+    if (process.platform !== 'darwin') return false;
+    
+    // We already have a robust starter, let's just use it
+    const success = await startMacOSAudioCapture(geminiSessionRef);
+    if (success) {
+        sendToRenderer('update-status', 'Audio stream recovered! Listening...');
+    }
+    return success;
 }
 
 async function sendAudioToGemini(base64Data, geminiSessionRef) {
@@ -805,7 +1006,7 @@ async function sendAudioToGemini(base64Data, geminiSessionRef) {
 
 async function sendImageToGeminiHttp(base64Data, prompt) {
     // Get available model based on rate limits
-    const model = getAvailableModel();
+    const model = getSafeGenerationModel();
 
     const apiKey = getApiKey();
     if (!apiKey) {
@@ -817,12 +1018,17 @@ async function sendImageToGeminiHttp(base64Data, prompt) {
 
         const contents = [
             {
-                inlineData: {
-                    mimeType: 'image/jpeg',
-                    data: base64Data,
-                },
-            },
-            { text: prompt },
+                role: 'user',
+                parts: [
+                    {
+                        inlineData: {
+                            mimeType: 'image/jpeg',
+                            data: base64Data,
+                        },
+                    },
+                    { text: prompt }
+                ]
+            }
         ];
 
         console.log(`Sending image to ${model} (streaming)...`);
@@ -1083,6 +1289,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     ipcMain.handle('close-session', async event => {
         try {
             stopMacOSAudioCapture();
+            clearCurrentTranscriptionState();
 
             if (currentProviderMode === 'cloud') {
                 closeCloud();
@@ -1136,8 +1343,8 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     ipcMain.handle('update-google-search-setting', async (event, enabled) => {
         try {
             console.log('Google Search setting updated to:', enabled);
-            // The setting is already saved in localStorage by the renderer
-            // This is just for logging/confirmation
+            if (!global.settingsCache) global.settingsCache = {};
+            global.settingsCache.googleSearchEnabled = Boolean(enabled);
             return { success: true };
         } catch (error) {
             console.error('Error updating Google Search setting:', error);

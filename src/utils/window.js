@@ -30,8 +30,19 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     const { session, desktopCapturer } = require('electron');
     session.defaultSession.setDisplayMediaRequestHandler(
         (request, callback) => {
-            desktopCapturer.getSources({ types: ['screen'] }).then(sources => {
-                callback({ video: sources[0], audio: 'loopback' });
+            desktopCapturer.getSources({ types: ['screen', 'window'] }).then(sources => {
+                if (sources.length > 0) {
+                    console.log(`[ScreenCapture] Sources found: ${sources.length}. Selecting first source: ${sources[0].name}`);
+                    callback({ video: sources[0], audio: 'loopback' });
+                } else {
+                    console.error('[ScreenCapture] No screen or window sources found');
+                    // If no sources, we can't fulfill the request manually.
+                    // On modern macOS, this often means permissions are denied or useSystemPicker is needed.
+                    callback({ video: request.videoRequested, audio: request.audioRequested });
+                }
+            }).catch(err => {
+                console.error('[ScreenCapture] Error getting sources:', err);
+                callback({ error: err.message });
             });
         },
         { useSystemPicker: true }
